@@ -1089,35 +1089,6 @@ def cash_rounding_fields_to_company_dependent(env):
 
 @openupgrade.migrate()
 def migrate(env, version):
-    # OOW-PREMIG-SAFETY (BLY 2026-06-03): red de seguridad de R21/R22. En un run
-    # el pre-migration.sql de oow se aplico de forma incompleta (psql sin
-    # ON_ERROR_STOP y salida swallowed por exec_run -> un fallo en una sentencia
-    # es invisible). Re-aplicamos aqui las correcciones criticas de forma
-    # idempotente justo antes de que account las necesite. logged_query deja
-    # los conteos visibles en el log.
-    openupgrade.logged_query(env.cr, """
-        UPDATE ir_model_data d SET res_id = sub.pid FROM (
-            SELECT p.id AS pid FROM ir_property p
-            JOIN ir_model_fields f ON f.id = p.fields_id
-            WHERE f.model='res.partner' AND f.name='trust'
-              AND p.company_id IS NULL AND p.res_id IS NULL
-            ORDER BY p.id LIMIT 1) sub
-        WHERE d.module='account' AND d.name='default_followup_trust'
-          AND d.res_id IS DISTINCT FROM sub.pid""")
-    openupgrade.logged_query(env.cr, """
-        UPDATE ir_model_data d SET res_id = sub.pid FROM (
-            SELECT p.id AS pid FROM ir_property p
-            JOIN ir_model_fields f ON f.id = p.fields_id
-            WHERE f.model='res.partner' AND f.name='property_stock_customer'
-              AND p.company_id IS NULL AND p.res_id IS NULL
-            ORDER BY p.id LIMIT 1) sub
-        WHERE d.module='stock' AND d.name='property_stock_customer'
-          AND d.res_id IS DISTINCT FROM sub.pid""")
-    openupgrade.logged_query(env.cr, """
-        UPDATE account_reconcile_model
-        SET rule_type = 'invoice_matching'
-        WHERE rule_type IN ('writeoff_button', 'writeoff_suggestion')
-          AND account_id IS NULL""")
     # OOW perf-fix (BLY 2026-06-02): indexar los FK usados como reverse-o2m
     # (move.payment_ids / move.statement_line_ids) en los bucles/recompute por-move.
     # Sin estos indices cada acceso es un seq-scan de account_payment / 
