@@ -1039,7 +1039,12 @@ def fill_account_move_line_missing_fields(env):
 
 
 def fill_account_move_invoice_partner_bank_id(env):
-    """Avoid this heavy ORM computation doing it by SQL."""
+    """Avoid this heavy ORM computation doing it by SQL.
+
+    Only for the moves that don't come from an invoice: migration_invoice_moves
+    has already written the bank account chosen on each invoice
+    (account_invoice.partner_bank_id), and it must be kept.
+    """
     openupgrade.logged_query(
         env.cr,
         """
@@ -1058,6 +1063,7 @@ def fill_account_move_invoice_partner_bank_id(env):
             ORDER BY rpb.sequence, rpb.id
             LIMIT 1
         )
+        WHERE am.old_invoice_id IS NULL
         """
     )
 
