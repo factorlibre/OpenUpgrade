@@ -413,6 +413,179 @@ def fill_company_account_journal_suspense_account_id(env):
     journals._compute_suspense_account_id()
 
 
+#: OOW-STL-NO-MOVE-POLICY (migrations/oow-core#126). Before 14.0 a statement line
+#: had no journal entry until it was reconciled; fill_statement_lines_with_no_move
+#: gives every unreconciled line one (bank against the journal's suspense account),
+#: so the bank and suspense balances no longer match the previous version. These
+#: system parameters let the migration decide what to do with those lines:
+#:   policy           create (default, the OCA behaviour) | delete | cancel
+#:                    delete: the line is removed before its entry exists (a full
+#:                    copy stays in openupgrade_legacy_14_0_stl_deleted).
+#:                    cancel: the entry is created as usual and only recorded;
+#:                    Odoo 14 forbids a posted statement with a non-posted entry,
+#:                    so the cancellation is left to whoever finishes the
+#:                    migration, in the target version.
+#:   date_to          YYYY-MM-DD: the policy only applies up to that date (lines
+#:                    after it keep their new entry). Empty: every line.
+#:   open_statements  include (default) | exclude: whether the policy also applies
+#:                    to lines of statements still open (their entries stay draft).
+#: Every line without entry is recorded, with what was done to it, in
+#: openupgrade_legacy_14_0_stl_no_move, also with the default policy.
+#: With delete or cancel the statements lose lines from their running balance:
+#: in 16.0 they show as incomplete (balance_end_real vs computed balance).
+STL_NO_MOVE_PARAM = "openupgrade.account.statement_line_no_move."
+STL_NO_MOVE_TABLE = "openupgrade_legacy_14_0_stl_no_move"
+STL_DELETED_TABLE = "openupgrade_legacy_14_0_stl_deleted"
+
+
+def _stl_no_move_policy(env):
+    env.cr.execute(
+        "SELECT key, value FROM ir_config_parameter WHERE key LIKE %s",
+        (STL_NO_MOVE_PARAM + "%",),
+    )
+    params = {
+        key[len(STL_NO_MOVE_PARAM):]: (value or "").strip()
+        for key, value in env.cr.fetchall()
+    }
+    policy = params.get("policy") or "create"
+    date_to = params.get("date_to") or None
+    open_statements = params.get("open_statements") or "include"
+    if policy not in ("create", "delete", "cancel"):
+        raise Exception(
+            "OOW-STL-NO-MOVE-POLICY: %spolicy=%r (create, delete or cancel)"
+            % (STL_NO_MOVE_PARAM, policy)
+        )
+    if open_statements not in ("include", "exclude"):
+        raise Exception(
+            "OOW-STL-NO-MOVE-POLICY: %sopen_statements=%r (include or exclude)"
+            % (STL_NO_MOVE_PARAM, open_statements)
+        )
+    if date_to:
+        env.cr.execute("SELECT %s::date", (date_to,))
+        date_to = env.cr.fetchone()[0]
+    return policy, date_to, open_statements
+
+
+def _check_stl_dependents(env):
+    """Refuse to delete statement lines that other tables still point to: a
+    CASCADE would silently remove rows that no copy keeps, a RESTRICT would
+    abort the whole module."""
+    env.cr.execute(
+        """
+        SELECT c.conrelid::regclass::text, a.attname
+        FROM pg_constraint c
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+        WHERE c.contype = 'f'
+            AND c.confrelid = 'account_bank_statement_line'::regclass
+            AND array_length(c.conkey, 1) = 1"""
+    )
+    blocking = []
+    for table, column in env.cr.fetchall():
+        env.cr.execute(
+            'SELECT count(*) FROM {table} t JOIN {reg} r '
+            'ON r.statement_line_id = t."{column}" AND r.action = \'delete\''.format(
+                table=table, reg=STL_NO_MOVE_TABLE, column=column
+            )
+        )
+        count = env.cr.fetchone()[0]
+        if count:
+            blocking.append("%s.%s (%s rows)" % (table, column, count))
+    if blocking:
+        raise Exception(
+            "OOW-STL-NO-MOVE-POLICY: statement lines to delete are still referenced"
+            " by %s; nothing deleted" % ", ".join(blocking)
+        )
+
+
+def apply_statement_line_no_move_policy(env):
+    """Record the statement lines without entry and apply the policy
+    (OOW-STL-NO-MOVE-POLICY). Runs before their entries are created."""
+    policy, date_to, open_statements = _stl_no_move_policy(env)
+    legacy_date = openupgrade.get_legacy_name("date")
+    env.cr.execute(
+        """
+        CREATE TABLE IF NOT EXISTS %s (
+            statement_line_id integer PRIMARY KEY,
+            statement_id integer,
+            statement_state varchar,
+            date date,
+            amount numeric,
+            action varchar NOT NULL
+        )"""
+        % STL_NO_MOVE_TABLE
+    )
+    env.cr.execute(
+        """
+        INSERT INTO {table}
+            (statement_line_id, statement_id, statement_state, date, amount, action)
+        SELECT absl.id, absl.statement_id, abs.state, absl.{date}, absl.amount,
+            CASE
+                WHEN %(policy)s = 'create' THEN 'create'
+                WHEN %(date_to)s::date IS NOT NULL
+                    AND absl.{date} > %(date_to)s::date THEN 'create'
+                WHEN %(exclude_open)s AND abs.state = 'open' THEN 'create'
+                ELSE %(policy)s
+            END
+        FROM account_bank_statement_line absl
+        JOIN account_bank_statement abs ON abs.id = absl.statement_id
+        WHERE absl.move_id IS NULL
+        ON CONFLICT (statement_line_id) DO NOTHING""".format(
+            table=STL_NO_MOVE_TABLE, date=legacy_date
+        ),
+        {
+            "policy": policy,
+            "date_to": date_to,
+            "exclude_open": open_statements == "exclude",
+        },
+    )
+    env.cr.execute(
+        "SELECT action, count(*) FROM %s GROUP BY action" % STL_NO_MOVE_TABLE
+    )
+    counts = dict(env.cr.fetchall())
+    _logger.info(
+        "OOW-STL-NO-MOVE-POLICY: policy=%s date_to=%s open_statements=%s: "
+        "%s statement lines without entry (create=%s delete=%s cancel=%s)",
+        policy, date_to or "-", open_statements, sum(counts.values()),
+        counts.get("create", 0), counts.get("delete", 0), counts.get("cancel", 0),
+    )
+    if not counts.get("delete"):
+        return
+    _check_stl_dependents(env)
+    # Created empty and filled with INSERT: with CREATE TABLE ... AS, a table
+    # left by a previous attempt would keep its rows and skip these ones.
+    env.cr.execute(
+        "CREATE TABLE IF NOT EXISTS {deleted} "
+        "(LIKE account_bank_statement_line)".format(deleted=STL_DELETED_TABLE)
+    )
+    env.cr.execute(
+        """
+        INSERT INTO {deleted}
+        SELECT absl.* FROM account_bank_statement_line absl
+        JOIN {table} r ON r.statement_line_id = absl.id
+        WHERE r.action = 'delete' AND absl.move_id IS NULL""".format(
+            deleted=STL_DELETED_TABLE, table=STL_NO_MOVE_TABLE
+        )
+    )
+    copied = env.cr.rowcount
+    env.cr.execute(
+        """
+        DELETE FROM account_bank_statement_line absl
+        USING {table} r
+        WHERE r.statement_line_id = absl.id AND r.action = 'delete'
+            AND absl.move_id IS NULL""".format(table=STL_NO_MOVE_TABLE)
+    )
+    if env.cr.rowcount != copied:
+        raise Exception(
+            "OOW-STL-NO-MOVE-POLICY: %s lines copied but %s deleted"
+            % (copied, env.cr.rowcount)
+        )
+    _logger.info(
+        "OOW-STL-NO-MOVE-POLICY: %s statement lines deleted (copy in %s)",
+        copied, STL_DELETED_TABLE,
+    )
+    env["account.bank.statement.line"].invalidate_cache()
+
+
 def fill_statement_lines_with_no_move(env):
     # OOW-BATCHED-STL-V2 (BLY 2026-06-03, R24): version por LOTES.
     # La original creaba el move de cada linea via ORM uno a uno (create +
@@ -430,6 +603,8 @@ def fill_statement_lines_with_no_move(env):
     # del batch; cualquier discrepancia ABORTA (rollback limpio del modulo).
     VALIDATE_N = 200
     BATCH = 500
+
+    apply_statement_line_no_move_policy(env)
 
     legacy_date = openupgrade.get_legacy_name("date")
 
